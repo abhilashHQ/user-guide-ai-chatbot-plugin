@@ -30,6 +30,7 @@ import hudson.model.ParametersDefinitionProperty;
 import hudson.model.PasswordParameterDefinition;
 import hudson.model.PasswordParameterValue;
 import hudson.model.Result;
+import hudson.model.Run;
 import hudson.model.User;
 import hudson.model.queue.QueueTaskFuture;
 import hudson.security.ACL;
@@ -240,6 +241,65 @@ class ChatbotApiActionTest {
         assertEquals(
                 "AssertionError: **** rejected, pin **** too\n        at AppTest.testLogin",
                 failedTest.getString("stackTrace"));
+    }
+
+    @Test
+    void masksUsernamesMarkedSecret(JenkinsRule j) throws Exception {
+        UsernamePasswordCredentialsImpl secretUser =
+                new UsernamePasswordCredentialsImpl(CredentialsScope.GLOBAL, "svc", "Svc", "svc-user-31", "svc-pass-31");
+        secretUser.setUsernameSecret(true);
+        UsernamePasswordCredentialsImpl plainUser = new UsernamePasswordCredentialsImpl(
+                CredentialsScope.GLOBAL, "ci", "CI", "ci-builder", "ci-pass-32");
+        List<StandardCredentials> used = List.of(secretUser, plainUser);
+        SystemCredentialsProvider.getInstance().getCredentials().addAll(used);
+        FreeStyleProject project = junitProject(j, build -> {
+            CredentialsProvider.trackAll(build, used);
+            return failingCase("testLogin", "svc-user-31 and ci-builder rejected");
+        });
+        FreeStyleBuild build = j.buildAndAssertStatus(Result.UNSTABLE, project);
+
+        assertEquals(
+                "**** and ci-builder rejected",
+                testResults(j, build)
+                        .getJSONArray("failedTests")
+                        .getJSONObject(0)
+                        .getString("stackTrace"));
+    }
+
+    @Test
+    void masksTheTokenTheBuildGot(JenkinsRule j) throws Exception {
+        PerBuildToken token = new PerBuildToken();
+        SystemCredentialsProvider.getInstance().getCredentials().add(token);
+        FreeStyleProject project = junitProject(j, build -> {
+            CredentialsProvider.track(build, token);
+            return failingCase("testPush", "sent build-token-22, stored item-token-11");
+        });
+        FreeStyleBuild build = j.buildAndAssertStatus(Result.UNSTABLE, project);
+
+        assertEquals(
+                "sent ****, stored ****",
+                testResults(j, build)
+                        .getJSONArray("failedTests")
+                        .getJSONObject(0)
+                        .getString("stackTrace"));
+    }
+
+    // Like a GitHub App credential, each build gets its own token
+    private static class PerBuildToken extends BaseStandardCredentials implements StringCredentials {
+        PerBuildToken() {
+            super(CredentialsScope.GLOBAL, "app", "App");
+        }
+
+        @Override
+        public Secret getSecret() {
+            return Secret.fromString("item-token-11");
+        }
+
+        @Override
+        public Credentials forRun(Run<?, ?> context) {
+            return new StringCredentialsImpl(
+                    CredentialsScope.GLOBAL, "app", "App", Secret.fromString("build-token-22"));
+        }
     }
 
     @Test
