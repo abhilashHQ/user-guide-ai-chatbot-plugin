@@ -7,9 +7,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useState } from "react";
 import { apiCall, ApiError } from "../api/api";
 import ChatView from "../components/Panel/ChatView/ChatView";
+import { useDraft } from "../components/Panel/useDraft";
 
 vi.mock("../api/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/api")>()),
@@ -91,13 +91,12 @@ const requestedPaths = () =>
 
 // Holds the draft like Panel does
 function TestChatView({ activeChatId }: { activeChatId: number | null }) {
-  const [draft, setDraft] = useState("");
+  const draft = useDraft();
   return (
     <ChatView
       activeChatId={activeChatId}
       onCreateChat={vi.fn()}
-      inputValue={draft}
-      setInputValue={setDraft}
+      draft={draft}
       onErrorAfterLeaving={vi.fn()}
     />
   );
@@ -208,7 +207,7 @@ test.each([false, true])(
     replaceTurn7Elsewhere(reloadFails);
     fireEvent.click(screen.getByTitle("Confirm Edit Button"));
 
-    const dismiss = await screen.findByRole("button", { name: "Dismiss edit" });
+    const dismiss = await screen.findByRole("button", { name: "Dismiss text" });
     await waitFor(() =>
       expect(shownTurnIds()).toEqual(
         reloadFails ? range(1, 10) : [...range(1, 6), 11],
@@ -250,7 +249,7 @@ test("a retry of a turn replaced in another tab leaves no text behind", async ()
   fireEvent.click(screen.getAllByTitle("Retry Button")[6]);
 
   await waitFor(() => expect(shownTurnIds()).toEqual([...range(1, 6), 11]));
-  expect(screen.queryByRole("button", { name: "Dismiss edit" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Dismiss text" })).toBeNull();
 });
 
 test("a second rejected edit keeps the first one", async () => {
@@ -279,7 +278,7 @@ test("a second rejected edit keeps the first one", async () => {
   expect(screen.getByText("Second edit")).toBeDefined();
 
   // The newest one is on top
-  fireEvent.click(screen.getAllByRole("button", { name: "Dismiss edit" })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: "Dismiss text" })[0]);
   expect(screen.queryByText("Second edit")).toBeNull();
   expect(screen.getByText("First edit")).toBeDefined();
 });
@@ -418,7 +417,7 @@ test("an edit of a turn replaced in another tab keeps as many turns loaded", asy
   });
   fireEvent.click(screen.getByTitle("Confirm Edit Button"));
 
-  await screen.findByRole("button", { name: "Dismiss edit" });
+  await screen.findByRole("button", { name: "Dismiss text" });
   await screen.findByTitle("Send message");
   expect(shownTurnIds()).toEqual(range(31, 60));
 });
@@ -495,7 +494,7 @@ test("a failed edit whose turn is gone after the reload keeps its text", async (
 
   confirmEdit();
 
-  const dismiss = await screen.findByRole("button", { name: "Dismiss edit" });
+  const dismiss = await screen.findByRole("button", { name: "Dismiss text" });
   expect(screen.getByText("My edit")).toBeDefined();
   fireEvent.click(dismiss);
   expect(screen.queryByText("My edit")).toBeNull();
@@ -649,4 +648,108 @@ test("an open edit keeps its text when another tab removes its turn", async () =
 
   await screen.findByText(/^Lost the connection/);
   expect(screen.getByText("My edit")).toBeDefined();
+});
+
+test("text typed into an edit box while the chat reloads is kept", async () => {
+  turnIds = range(1, 10);
+  await openChat();
+  openEdit(8, "My edit");
+  let finishReload = () => {};
+  const reloading = new Promise<void>((resolve) => {
+    finishReload = resolve;
+  });
+  const answerRequest = vi.mocked(apiCall).getMockImplementation()!;
+  vi.mocked(apiCall).mockImplementation(async (request) => {
+    if (request.path.startsWith("chats/1?")) await reloading;
+    return answerRequest(request);
+  });
+  sendMessage = loseResponse(() => {
+    turnIds = [...range(1, 6), 11];
+    questions[11] = "Question 7.";
+  });
+  fireEvent.click(screen.getAllByTitle("Retry Button")[6]);
+  await screen.findByText(/^Failed to send/);
+
+  fireEvent.change(screen.getByDisplayValue("My edit"), {
+    target: { value: "My longer edit" },
+  });
+  finishReload();
+
+  await screen.findByText(/^Lost the connection/);
+  expect(screen.getByText("My longer edit")).toBeDefined();
+});
+
+test("a failed send keeps its text next to a newer draft", async () => {
+  turnIds = range(1, 10);
+  await openChat();
+  let failSend = () => {};
+  sendMessage = () =>
+    new Promise((_, reject) => {
+      failSend = () => reject(new ApiError(500));
+    });
+  send("Unsent text");
+  fireEvent.change(composer(), { target: { value: "Newer draft" } });
+
+  failSend();
+
+  await screen.findByTitle("Send message");
+  expect(composer().value).toBe("Newer draft");
+  expect(screen.getByText("Unsent text")).toBeDefined();
+});
+
+test("an answer whose chat can't be reloaded is followed until it can", async () => {
+  turnIds = range(1, 10);
+  await openChat();
+  sendMessage = async () => {
+    turnIds = range(1, 11);
+    isAnswering = true;
+    failHistory = true;
+    return new Response(
+      new ReadableStream({
+        start: (controller) => controller.error(new Error("connection lost")),
+      }),
+    );
+  };
+  send("Question 11.");
+  await screen.findByText(/^Failed to load chat history/);
+
+  const stop = screen.getByTitle<HTMLButtonElement>("Stop answer");
+  screen
+    .getAllByTitle<HTMLButtonElement>("Edit Button")
+    .forEach((button) => expect(button.disabled).toBe(true));
+  failHistory = false;
+  await waitFor(() => expect(stop.disabled).toBe(false));
+  fireEvent.click(stop);
+  await waitFor(() =>
+    expect(requestedPaths()).toContain("chats/1/stop?qa_pair_id=11"),
+  );
+  isAnswering = false;
+
+  await screen.findByTitle("Send message", {}, { timeout: 4000 });
+  expect(screen.getByText("Answer 11.")).toBeDefined();
+}, 10_000);
+
+test("a stop that could not be sent is reported when the chat can't be reloaded", async () => {
+  turnIds = range(1, 10);
+  await openChat();
+  let breakOff = () => {};
+  sendMessage = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          breakOff = () => controller.error(new Error("connection lost"));
+        },
+      }),
+    );
+  send("Question 11.");
+  const stop = screen.getByTitle<HTMLButtonElement>("Stop answer");
+  await waitFor(() => expect(stop.disabled).toBe(false));
+  fireEvent.click(stop);
+
+  failHistory = true;
+  isAnswering = true;
+  breakOff();
+
+  await screen.findByText("Failed to stop the answer. Please try again.");
+  expect(screen.getByTitle("Stop answer")).toBeDefined();
 });

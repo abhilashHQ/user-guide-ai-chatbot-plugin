@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { Box } from "@mui/material";
 import { ChatPlaceholder } from "./ChatPlaceholder/ChatPlaceholder";
 import ChatContent from "./ChatContent/ChatContent";
@@ -10,8 +10,9 @@ import {
   QuestionEntity,
 } from "../../../models/models";
 import ErrorBanner from "../../ErrorBanner";
-import RejectedEdit from "./RejectedEdit";
+import UnsentText from "./UnsentText";
 import { readStreamLines } from "./readStreamLines";
+import type { Draft } from "../useDraft";
 
 // The view before an edit, retry or send. qaPairId is the edited or retried turn.
 interface Snapshot {
@@ -22,8 +23,7 @@ interface Snapshot {
 interface ChatViewProps {
   activeChatId: number | null;
   onCreateChat: (chat: ChatEntity) => void;
-  inputValue: string;
-  setInputValue: React.Dispatch<React.SetStateAction<string>>;
+  draft: Draft;
   // For a request that fails after the user opened another chat
   onErrorAfterLeaving: (message: string) => void;
 }
@@ -33,13 +33,13 @@ const MAX_QA_PAIR_LIMIT = 100;
 const ANSWER_POLL_MS = 2000;
 // Stop takes the send button's place, so a double click on send must not hit it
 const STOP_ARM_MS = 600;
+const STOP_FAILED = "Failed to stop the answer. Please try again.";
 const STOP_FAILED_AFTER_LEAVING = "Failed to stop the answer in another chat.";
 
 export default function ChatView({
   activeChatId,
   onCreateChat,
-  inputValue,
-  setInputValue,
+  draft,
   onErrorAfterLeaving,
 }: ChatViewProps) {
   const [messages, setMessages] = useState<QAPairEntity[]>([]);
@@ -365,7 +365,7 @@ export default function ChatView({
       return;
     }
     if (!isAnswerFailed) {
-      setErrorMessage("Failed to stop the answer. Please try again.");
+      setErrorMessage(STOP_FAILED);
       return;
     }
 
@@ -417,35 +417,13 @@ export default function ChatView({
     return removedTurns ? newest : undefined;
   };
 
-  // Stops the answer of a view the user left, whose stream broke before it sent the
-  // turn id. Returns false if the turn could not be found.
-  const stopAfterLeaving = async (
-    chatId: number,
-    prompt: string,
-    snapshot: Snapshot,
-  ) => {
-    let history;
-    try {
-      history = await requestHistory(chatId, null, QA_PAIR_LIMIT);
-    } catch (error) {
-      console.error("Failed to find the answer to stop:", error);
-      return false;
-    }
-    const savedTurn = findSavedTurn(history.turns, prompt, snapshot);
-    if (!savedTurn) return false;
-    if (history.isAnswering) {
-      await requestStop(chatId, savedTurn.id).catch((error) =>
-        onStopFailed(chatId, error),
-      );
-    }
-    return true;
-  };
-
   const dropEdits = useCallback(
-    (isDropped: (qaPairId: number) => boolean) =>
+    (isDropped: (qaPairId: number, text: string) => boolean) =>
       setEdits((prev) =>
         Object.fromEntries(
-          Object.entries(prev).filter(([id]) => !isDropped(Number(id))),
+          Object.entries(prev).filter(
+            ([id, text]) => !isDropped(Number(id), text),
+          ),
         ),
       ),
     [],
@@ -459,10 +437,6 @@ export default function ChatView({
     [dropEdits],
   );
 
-  // Keeps a newer draft
-  const restoreDraft = (prompt: string) =>
-    setInputValue((current) => (current.trim() ? current : prompt));
-
   const onSendMessage = async (
     prompt: string,
     rollbackSnapshot?: Snapshot,
@@ -472,7 +446,7 @@ export default function ChatView({
     if (!prompt.trim() || isAnswering) return;
 
     // Keep the draft on edit and retry
-    if (!request) setInputValue("");
+    if (!request) draft.setText("");
     // Edit and retry remove their turn and the ones after it, with their open edits.
     // The text of the edit being sent is handled on its own.
     const firstRemovedId = rollbackSnapshot?.qaPairId;
@@ -485,9 +459,7 @@ export default function ChatView({
           messages.some((m) => m.id === Number(id)),
       ),
     );
-    const dropRemovedEdits = () =>
-      dropEdits((id) => id in removedEdits || id === editedQaPairId);
-    dropRemovedEdits();
+    dropEdits((id) => id in removedEdits || id === editedQaPairId);
     setIsBotAnswering(true);
     setErrorMessage(null);
     stopRequestedRef.current = false;
@@ -529,7 +501,7 @@ export default function ChatView({
         cancelWaitingSendRef.current = null;
 
         if (!reloadLanded) {
-          restoreDraft(prompt);
+          draft.restore(prompt);
           return;
         }
         waited = true;
@@ -537,7 +509,7 @@ export default function ChatView({
       if (waited) {
         if (isRemoteAnsweringRef.current) {
           // Same as a 409: nothing is sent, the running answer is shown instead
-          restoreDraft(prompt);
+          draft.restore(prompt);
           setErrorMessage("An answer is still being generated in this chat.");
           return;
         }
@@ -711,20 +683,46 @@ export default function ChatView({
       if (!isMountedRef.current) {
         // The user opened another chat. An accepted answer is left to the server,
         // unless Stop was pressed before the stream could tell which turn to stop
-        if (
-          chatId &&
-          stopRequestedRef.current &&
-          streamQaPairIdRef.current === null
-        ) {
-          if (await stopAfterLeaving(chatId, prompt, snapshot)) return;
-          if (accepted) onErrorAfterLeaving(STOP_FAILED_AFTER_LEAVING);
+        const isStopPending =
+          stopRequestedRef.current && streamQaPairIdRef.current === null;
+        if (accepted && !isStopPending) return;
+
+        // Without a clear no from the server, the turn may have been saved
+        const isRejected =
+          error instanceof ApiError && [404, 409].includes(error.status);
+        let history = null;
+        if (chatId && !isRejected) {
+          try {
+            history = await requestHistory(chatId, null, QA_PAIR_LIMIT);
+          } catch (historyError) {
+            console.error("Failed to check the chat:", historyError);
+          }
+          const savedTurn = findSavedTurn(
+            history?.turns ?? null,
+            prompt,
+            snapshot,
+          );
+          if (savedTurn) {
+            if (isStopPending && history?.isAnswering) {
+              await requestStop(chatId, savedTurn.id).catch((stopError) =>
+                onStopFailed(chatId!, stopError),
+              );
+            }
+            return;
+          }
         }
-        if (accepted) return;
+
         console.error("Failed to send after leaving the chat:", error);
         // A retry has no new text, its question is still in the chat
         const isRetry = request && editedQaPairId === undefined;
-        if (!isRetry) restoreDraft(prompt);
-        onErrorAfterLeaving("A message in another chat failed to send.");
+        if (!accepted && !isRetry) draft.restore(prompt);
+        const mayStillRun =
+          accepted || (isStopPending && !isRejected && !history);
+        onErrorAfterLeaving(
+          mayStillRun
+            ? STOP_FAILED_AFTER_LEAVING
+            : "A message in another chat failed to send.",
+        );
         return;
       }
 
@@ -734,15 +732,16 @@ export default function ChatView({
       const openChatId = activeChatIdRef.current;
       if (openChatId !== chatId && (activeChatId || openChatId)) return;
 
-      // Stop was pressed before the stream could tell which turn to stop
-      const stopSavedTurn = async (savedTurn: QAPairEntity | undefined) => {
-        if (
-          savedTurn &&
-          stopRequestedRef.current &&
-          streamQaPairIdRef.current === null &&
-          isRemoteAnsweringRef.current
-        )
+      // For a stop pressed before the stream could tell which turn to stop
+      const stopSavedTurn = async (newestPage: QAPairEntity[] | null) => {
+        if (!stopRequestedRef.current || streamQaPairIdRef.current !== null)
+          return;
+        const savedTurn = findSavedTurn(newestPage, prompt, snapshot);
+        if (savedTurn && isRemoteAnsweringRef.current) {
           await stopTurn(chatId!, savedTurn.id);
+        } else if (!newestPage && !isMountedRef.current) {
+          onErrorAfterLeaving(STOP_FAILED_AFTER_LEAVING);
+        }
       };
 
       console.error("Error during message streaming:", error);
@@ -751,7 +750,7 @@ export default function ChatView({
         // The chat already has an answer running that this view did not start.
         // Nothing was sent; show that answer so it can be stopped
         restoreSnapshot();
-        restoreDraft(prompt);
+        draft.restore(prompt);
         setErrorMessage("An answer is still being generated in this chat.");
         await reloadMessages(chatId);
       } else if (accepted && chatId) {
@@ -760,7 +759,14 @@ export default function ChatView({
           "Lost the connection to the answer. Reloading the chat.",
         );
         const newestPage = await reloadMessages(chatId);
-        await stopSavedTurn(findSavedTurn(newestPage, prompt, snapshot));
+        if (!newestPage && activeChatIdRef.current === chatId) {
+          // Follow the answer like one from another tab, until the chat loads again
+          isRemoteAnsweringRef.current = true;
+          setIsRemoteAnswering(true);
+          if (stopRequestedRef.current && streamQaPairIdRef.current === null)
+            setErrorMessage(STOP_FAILED);
+        }
+        await stopSavedTurn(newestPage);
       } else if (
         error instanceof ApiError &&
         error.status === 404 &&
@@ -782,11 +788,11 @@ export default function ChatView({
         const sendFailed = "Failed to send the message. Please try again.";
         restoreSnapshot();
         // An edit's text goes back into its own edit box, and a retry has no new text
-        if (editedQaPairId !== undefined) {
-          setEdits((prev) => ({ ...prev, [editedQaPairId]: prompt }));
-        } else if (!request) {
-          restoreDraft(prompt);
-        }
+        const restoredEdits: Record<number, string> = { ...removedEdits };
+        if (editedQaPairId !== undefined)
+          restoredEdits[editedQaPairId] = prompt;
+        setEdits((prev) => ({ ...prev, ...restoredEdits }));
+        const undoRestore = request ? null : draft.restore(prompt);
         setErrorMessage(sendFailed);
         if (!chatId) return;
 
@@ -795,26 +801,18 @@ export default function ChatView({
           chatId,
           snapshot.messages.length + 1,
         );
-        const savedTurn = findSavedTurn(newestPage, prompt, snapshot);
-        // The draft belongs to another chat by now
-        if (!isMountedRef.current) {
-          await stopSavedTurn(savedTurn);
-          return;
-        }
-
-        if (!savedTurn) {
+        if (findSavedTurn(newestPage, prompt, snapshot)) {
+          undoRestore?.();
+          // Keep what the user has typed since
+          dropEdits((id, text) => restoredEdits[id] === text);
+          setErrorMessage(
+            "Lost the connection to the answer. Reloading the chat.",
+          );
+        } else {
           // A failed reload replaces the message with its own
           setErrorMessage(sendFailed);
-          return;
         }
-        dropRemovedEdits();
-        if (!request) {
-          setInputValue((current) => (current === prompt ? "" : current));
-        }
-        setErrorMessage(
-          "Lost the connection to the answer. Reloading the chat.",
-        );
-        await stopSavedTurn(savedTurn);
+        await stopSavedTurn(newestPage);
       }
     } finally {
       unconfirmedQaIdRef.current = null;
@@ -843,8 +841,9 @@ export default function ChatView({
     let qaPairId = streamChatIdRef.current
       ? streamQaPairIdRef.current
       : (messages[messages.length - 1]?.id ?? null);
-    if (qaPairId === null && !streamChatIdRef.current) {
-      // Another tab started the first answer while the empty history was loading
+    if ((qaPairId === null || qaPairId < 0) && !streamChatIdRef.current) {
+      // Another tab started the first answer while the empty history was loading, or
+      // the chat could not be reloaded after the connection to the answer broke
       const newestPage = await reloadMessages(chatId);
       if (!isRemoteAnsweringRef.current) return;
       qaPairId = newestPage?.at(-1)?.id ?? null;
@@ -974,17 +973,25 @@ export default function ChatView({
           onLoadOlder={onLoadOlder}
         />
       )}
-      {rejectedEdits.length + lostEdits.length > 0 && (
+      {draft.unsentTexts.length + rejectedEdits.length + lostEdits.length >
+        0 && (
         <Box sx={{ flexShrink: 0, maxHeight: "40%", overflowY: "auto" }}>
+          {draft.unsentTexts.map(({ id, text }) => (
+            <UnsentText
+              key={`unsent-${id}`}
+              text={text}
+              onDismiss={() => draft.dismissUnsent(id)}
+            />
+          ))}
           {lostEdits.map(([id, text]) => (
-            <RejectedEdit
+            <UnsentText
               key={`turn-${id}`}
               text={text}
               onDismiss={() => onEditTextChange(Number(id), null)}
             />
           ))}
           {rejectedEdits.map(({ id, text }) => (
-            <RejectedEdit
+            <UnsentText
               key={id}
               text={text}
               onDismiss={() =>
@@ -1001,8 +1008,8 @@ export default function ChatView({
         canStop={isStopArmed}
         onStopAnswer={onStopAnswer}
         onUploadContext={onUploadContext}
-        inputValue={inputValue}
-        setInputValue={setInputValue}
+        inputValue={draft.text}
+        setInputValue={draft.setText}
       />
 
       <ErrorBanner message={errorMessage} handleCloseError={handleCloseError} />

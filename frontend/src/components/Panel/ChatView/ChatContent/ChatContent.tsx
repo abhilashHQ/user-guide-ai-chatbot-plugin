@@ -255,7 +255,8 @@ export default function ChatContent({
               onEditTextChange={onEditTextChange}
               onEditConfirm={onEditConfirm}
               onRetry={onRetry}
-              actionsDisabled={actionsDisabled}
+              // A turn without a server id can't be edited or retried
+              actionsDisabled={actionsDisabled || m.id < 0}
             />
           ))
         )}

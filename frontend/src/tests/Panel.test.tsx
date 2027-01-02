@@ -9,7 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { apiCall } from "../api/api";
+import { apiCall, ApiError } from "../api/api";
 import Panel from "../components/Panel/Panel";
 
 vi.mock("../api/api");
@@ -279,6 +279,13 @@ test.each([
     expectedDraft: "Unsent text",
   },
   {
+    name: "edit with a newer draft",
+    request: "PUT messages/7/edit",
+    start: () => editTurn("Unsent text"),
+    newDraft: "Newer draft",
+    expectedDraft: "Newer draft",
+  },
+  {
     name: "retry",
     request: "POST messages/7/retry",
     start: () => fireEvent.click(screen.getByTitle("Retry Button")),
@@ -309,6 +316,7 @@ test.each([
 
     screen.getByText("A message in another chat failed to send.");
     expect(composer().value).toBe(expectedDraft);
+    if (newDraft) expect(screen.getByText("Unsent text")).toBeDefined();
   },
 );
 
@@ -449,10 +457,11 @@ test("a reload that finishes after New Chat leaves the new draft alone", async (
   expect(composer().value).toBe("continue");
 });
 
-// Opens a chat whose next send is saved as turn 8, presses Stop before the server
-// has sent the turn id, and returns a way to break the connection
+// Opens a chat whose next send is saved as turn 8, by default presses Stop before the
+// server has sent the turn id, and returns a way to break the connection
 async function stopBeforeStarted({
   accepted = false,
+  pressStop = true,
   stopResponse = async () => Response.json({ stopped: true }),
 } = {}) {
   const savedTurn = {
@@ -489,12 +498,15 @@ async function stopBeforeStarted({
   renderPanel();
   await openSavedChat();
   sendMessage("Sent text");
-  const stop = screen.getByTitle<HTMLButtonElement>("Stop answer");
-  await waitFor(() => expect(stop.disabled).toBe(false));
-  await act(async () => {
-    fireEvent.click(stop);
-  });
-  return () => act(async () => breakOff(new TypeError("Failed to fetch")));
+  if (pressStop) {
+    const stop = screen.getByTitle<HTMLButtonElement>("Stop answer");
+    await waitFor(() => expect(stop.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(stop);
+    });
+  }
+  return (error: Error = new TypeError("Failed to fetch")) =>
+    act(async () => breakOff(error));
 }
 
 const stopRequests = () =>
@@ -533,23 +545,77 @@ test("a stop that fails after the user left the chat is reported", async () => {
   expect(composer().value).toBe("");
 });
 
-test("a stop is still sent when the user leaves while the chat reloads", async () => {
+test.each([false, true])(
+  "a stop is not lost when the user leaves while the chat reloads (reload fails: %s)",
+  async (reloadFails) => {
+    const breakOff = await stopBeforeStarted();
+    const answer = vi.mocked(apiCall).getMockImplementation()!;
+    let finishReload = () => {};
+    const reloading = new Promise<void>((resolve) => {
+      finishReload = resolve;
+    });
+    vi.mocked(apiCall).mockImplementation(async (request) => {
+      if (request.path.startsWith("chats/1?")) {
+        await reloading;
+        if (reloadFails) throw new Error("HTTP Error: 502");
+      }
+      return answer(request);
+    });
+    await breakOff();
+    await startNewChat();
+
+    await act(async () => finishReload());
+
+    if (reloadFails) {
+      await screen.findByText("Failed to stop the answer in another chat.");
+      expect(composer().value).toBe("Sent text");
+    } else {
+      await waitFor(() =>
+        expect(stopRequests()).toEqual(["chats/1/stop?qa_pair_id=8"]),
+      );
+      expect(composer().value).toBe("");
+    }
+  },
+);
+
+test.each([404, 409])(
+  "a rejected request does not stop the same question sent in another tab (%s)",
+  async (status) => {
+    const fail = await stopBeforeStarted();
+    await startNewChat();
+
+    await fail(Object.assign(new ApiError(status), { status }));
+
+    await screen.findByText("A message in another chat failed to send.");
+    expect(stopRequests()).toEqual([]);
+    expect(composer().value).toBe("Sent text");
+  },
+);
+
+test("a saved message whose response is lost after the user left is not reported", async () => {
+  const breakOff = await stopBeforeStarted({ pressStop: false });
+  await startNewChat();
+  fireEvent.change(composer(), { target: { value: "Newer draft" } });
+
+  await breakOff();
+
+  expect(screen.queryByText(/another chat/)).toBeNull();
+  expect(screen.queryByText("Sent text")).toBeNull();
+  expect(composer().value).toBe("Newer draft");
+  expect(stopRequests()).toEqual([]);
+});
+
+test("a stop is reported when the chat the user left can't be loaded either", async () => {
   const breakOff = await stopBeforeStarted();
   const answer = vi.mocked(apiCall).getMockImplementation()!;
-  let finishReload = () => {};
-  const reloading = new Promise<void>((resolve) => {
-    finishReload = resolve;
-  });
+  await startNewChat();
   vi.mocked(apiCall).mockImplementation(async (request) => {
-    if (request.path.startsWith("chats/1?")) await reloading;
+    if (request.path.startsWith("chats/1?")) throw new Error("HTTP Error: 502");
     return answer(request);
   });
+
   await breakOff();
-  await startNewChat();
 
-  await act(async () => finishReload());
-
-  await waitFor(() =>
-    expect(stopRequests()).toEqual(["chats/1/stop?qa_pair_id=8"]),
-  );
+  await screen.findByText("Failed to stop the answer in another chat.");
+  expect(composer().value).toBe("Sent text");
 });

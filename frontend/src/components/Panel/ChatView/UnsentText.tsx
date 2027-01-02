@@ -3,7 +3,7 @@ import { Alert, Box, Button, IconButton } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import { copyText } from "./ChatContent/Message/copyText";
 
-export default function RejectedEdit({
+export default function UnsentText({
   text,
   onDismiss,
 }: {
@@ -29,7 +29,7 @@ export default function RejectedEdit({
             {copied ? "Copied!" : "Copy"}
           </Button>
           <IconButton
-            aria-label="Dismiss edit"
+            aria-label="Dismiss text"
             color="inherit"
             size="small"
             onClick={onDismiss}
@@ -39,7 +39,7 @@ export default function RejectedEdit({
         </>
       }
     >
-      Your edit was not sent:
+      This was not sent:
       <Box
         sx={{
           maxHeight: 120,

@@ -5,6 +5,7 @@ import type { ChatEntity } from "../../models/models";
 import ChatList from "./ChatList/ChatList";
 import ChatView from "./ChatView/ChatView";
 import ErrorBanner from "../ErrorBanner";
+import { useDraft } from "./useDraft";
 
 interface ChatPanelProps {
   isOpen: boolean;
@@ -27,7 +28,7 @@ export default function Panel({
   const [chatViewKey, setChatViewKey] = useState(0);
   const chatViewKeyRef = useRef(0);
   // Kept here because opening another chat replaces the chat view
-  const [draft, setDraft] = useState("");
+  const draft = useDraft();
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const openChat = (chatId: number | null) => {
@@ -95,8 +96,7 @@ export default function Panel({
           key={chatViewKey}
           activeChatId={activeChatId}
           onCreateChat={(chat) => onCreateChat(chat, chatViewKey)}
-          inputValue={draft}
-          setInputValue={setDraft}
+          draft={draft}
           onErrorAfterLeaving={setErrorMessage}
         />
         <ChatList
